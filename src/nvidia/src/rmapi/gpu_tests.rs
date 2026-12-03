@@ -4047,6 +4047,48 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         std::vec![(r1.base, base_phys + 0x3000, 0x1000)],
         "map_memory_dma must apply ContextDma offset (0x1000) + mem_offset (0x2000)"
     );
+
+    // 9. A sub-page VRAM length is rounded up to whole pages instead of rejected.
+    map_dma[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+    map_dma[0x18..0x20].copy_from_slice(&0x1a00u64.to_le_bytes());
+    map_dma[0x30..0x38].copy_from_slice(&0x4000u64.to_le_bytes());
+    eng.0.clear();
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut map_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&map_dma, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base + 0x4000, base_phys + 0x1000, 0x2000)]
+    );
+
+    // 10. An unaligned offset maps its containing pages; dmaOffset points at the offset itself.
+    map_dma[0x10..0x18].copy_from_slice(&0x1a00u64.to_le_bytes());
+    map_dma[0x18..0x20].copy_from_slice(&0x800u64.to_le_bytes());
+    map_dma[0x30..0x38].copy_from_slice(&0x8000u64.to_le_bytes());
+    eng.0.clear();
+    let rc = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut map_dma,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc, word(&map_dma, 0x38)), (0, status::OK.0));
+    assert_eq!(
+        eng.0,
+        std::vec![(r1.base + 0x8000, base_phys + 0x2000, 0x2000)]
+    );
+    let dma_offset = u64::from_le_bytes(map_dma[0x30..0x38].try_into().unwrap());
+    assert_eq!(dma_offset, r1.base + 0x8a00);
 }
 
 #[test]

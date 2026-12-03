@@ -1804,9 +1804,13 @@ fn post_map_memory_dma(node: &mut Node, top: &[u8]) -> Option<u32> {
     };
     let req_len = rd64(top, 0x18);
     let va = rd64(top, 0x30);
-    if (va & 0xfff) != 0 || (mem_offset & 0xfff) != 0 || mem_offset > size {
+    // `Node::map_memory_dma` mapped whole pages and returned `dmaOffset` at the unaligned offset.
+    let page_off = mem_offset & 0xfff;
+    if (va & 0xfff) != page_off || mem_offset > size {
         return Some(ST_INVALID_ARGUMENT);
     }
+    let (va, mem_offset) = (va - page_off, mem_offset - page_off);
+    let req_len = if req_len != 0 { req_len + page_off } else { 0 };
     let avail = size - mem_offset;
     let map_len = if let Some(r) = dma_range {
         if va < r.base || va > r.last {
@@ -1947,7 +1951,12 @@ fn post_unmap_memory_dma(node: &mut Node, top: &[u8]) {
         return;
     };
     let va = rd64(top, 0x18);
-    let req_size = rd64(top, 0x20);
+    let page_off = va & 0xfff;
+    let va = va - page_off;
+    let req_size = match rd64(top, 0x20) {
+        0 => 0,
+        n => n + page_off,
+    };
     let range_len = match range {
         Some(r) if va >= r.base && va <= r.last => r.last.saturating_sub(va).saturating_add(1),
         Some(_) => return,

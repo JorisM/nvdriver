@@ -1215,6 +1215,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else {
                 avail
             };
+            // Like stock RM, map whole pages and return the address of `eff_offset` inside the
+            // first one: NVENC's AQ packs sub-page buffers at unaligned offsets and lengths.
+            let page_off = eff_offset & 0xfff;
+            let eff_offset = eff_offset - page_off;
+            let map_len = (page_off + map_len).div_ceil(0x1000) * 0x1000;
+            let va = if (va & 0xfff) == page_off {
+                va - page_off
+            } else {
+                va
+            };
             let va = if default_space {
                 match self.default_dma_reserve(caller.owner, client, va, map_len) {
                     Some(va) => va,
@@ -1223,7 +1233,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else {
                 va
             };
-            top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+            top[0x30..0x38].copy_from_slice(&(va + page_off).to_le_bytes());
             match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
                     return engine.map_default_sysmem(
@@ -1235,7 +1245,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     );
                 }
                 Backing::Video { pte_kind, .. } => {
-                    if (va & 0xfff) != 0 || (eff_offset & 0xfff) != 0 || (map_len & 0xfff) != 0 {
+                    if (va & 0xfff) != 0 || (eff_offset & 0xfff) != 0 {
                         return status::INVALID_ARGUMENT;
                     }
                     if map_len != 0 && va.checked_add(map_len - 1).is_none() {
@@ -1293,7 +1303,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_CLIENT;
         }
         if top.len() >= 0x20 {
-            let va = quad(top, 0x18);
+            let va = quad(top, 0x18) & !0xfff;
             for slot in self.default_dma.iter_mut() {
                 if slot.is_some_and(|e| e.client == client && e.base == va) {
                     *slot = None;
