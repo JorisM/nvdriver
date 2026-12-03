@@ -229,6 +229,10 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
     exports: ExportFdTable<A>,
     /// Per-file (`owner`) negotiated driver version from `NV_ESC_CHECK_VERSION_STR` (`0xd2`).
     negotiated_versions: Slab<NegotiatedVersion, 0, A>,
+    /// GPU VA extents of `NV_ESC_RM_MAP_MEMORY_DMA` mappings in a device's default VA space
+    /// (no `hDma` range): allocated first-fit so mappings never overlap, freed on unmap and
+    /// with the owner's file.
+    default_dma: Slab<DefaultDmaExtent, 0, A>,
     /// Optional isolated policy store for unit tests.
     #[cfg(test)]
     test_version_store: Option<client::VersionStore>,
@@ -304,6 +308,21 @@ fn control_request(top: &[u8]) -> Control {
     }
 }
 
+/// One mapping in a device's default VA space (see [`ControlNode::default_dma`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DefaultDmaExtent {
+    owner: u64,
+    client: u32,
+    base: u64,
+    len: u64,
+}
+
+/// Window and granule of default-VA-space DMA mappings: above GSP-RM's split-VAS server range
+/// `[0x1_0000_0000, 0x1_2000_0000)`, 2 MiB aligned (big-page friendly).
+const DEFAULT_DMA_BASE: u64 = 0x2_0000_0000;
+const DEFAULT_DMA_END: u64 = 0x80_0000_0000;
+const DEFAULT_DMA_ALIGN: u64 = 0x20_0000;
+
 impl<const C: usize, const R: usize, A: RmAlloc> Default for ControlNode<C, R, A> {
     fn default() -> Self {
         Self::new()
@@ -320,6 +339,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             memblock_size: 0,
             exports: ExportFdTable::new(),
             negotiated_versions: Slab::new(),
+            default_dma: Slab::new(),
             #[cfg(test)]
             test_version_store: None,
         }
@@ -1162,8 +1182,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else if in_va != 0 {
             in_va
         } else {
-            0x2_0000_0000u64 | (u64::from(handle & 0xffff) << 20)
+            // chosen below from the default VA space once the mapping's length is known
+            0
         };
+        let default_space = dma_range.is_none();
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -1192,6 +1214,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 req_len.min(avail)
             } else {
                 avail
+            };
+            let va = if default_space {
+                match self.default_dma_reserve(caller.owner, client, va, map_len) {
+                    Some(va) => va,
+                    None => return status::NO_MEMORY,
+                }
+            } else {
+                va
             };
             top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
             match backing {
@@ -1257,12 +1287,60 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `NV_ESC_RM_UNMAP_MEMORY_DMA` (`_nv000665rm`, NVOS47_PARAMETERS, 48 bytes).
-    fn unmap_memory_dma(&self, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn unmap_memory_dma(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
+        if top.len() >= 0x20 {
+            let va = quad(top, 0x18);
+            for slot in self.default_dma.iter_mut() {
+                if slot.is_some_and(|e| e.client == client && e.base == va) {
+                    *slot = None;
+                }
+            }
+        }
         status::OK
+    }
+
+    /// Reserves `len` bytes of `client`'s default VA space: at `want` when the caller gave a VA,
+    /// else the lowest free [`DEFAULT_DMA_ALIGN`]-aligned range in the window. `None` when the
+    /// window or the extent table is full.
+    fn default_dma_reserve(&mut self, owner: u64, client: u32, want: u64, len: u64) -> Option<u64> {
+        let span = len.max(1).div_ceil(0x1000) * 0x1000;
+        let base = if want != 0 {
+            want
+        } else {
+            let mut cur = DEFAULT_DMA_BASE;
+            loop {
+                let end = cur.checked_add(span)?;
+                if end > DEFAULT_DMA_END {
+                    return None;
+                }
+                let blocker = self
+                    .default_dma
+                    .iter()
+                    .flatten()
+                    .filter(|e| {
+                        e.client == client && e.base < end && cur < e.base.saturating_add(e.len)
+                    })
+                    .map(|e| e.base.saturating_add(e.len))
+                    .max();
+                match blocker {
+                    None => break cur,
+                    Some(next) => {
+                        cur = next.checked_add(DEFAULT_DMA_ALIGN - 1)? & !(DEFAULT_DMA_ALIGN - 1)
+                    }
+                }
+            }
+        };
+        self.default_dma.insert(DefaultDmaExtent {
+            owner,
+            client,
+            base,
+            len: span,
+        })?;
+        Some(base)
     }
 
     /// `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a`, `NVOS32_PARAMETERS` 0xb8 bytes, status at `+0x14`):
@@ -2937,6 +3015,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 *slot = None;
             }
         }
+        for slot in self.default_dma.iter_mut() {
+            if slot.is_some_and(|entry| entry.owner == owner) {
+                *slot = None;
+            }
+        }
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
@@ -3629,5 +3712,60 @@ mod version_negotiation_tests {
             read_cstr(&query_build_version_v2(&mut node, owner_a, client_a)[..256]),
             b"580.178.04"
         );
+    }
+}
+
+#[cfg(test)]
+mod default_dma_tests {
+    use super::{ControlNode, DEFAULT_DMA_ALIGN, DEFAULT_DMA_BASE};
+
+    type Node = ControlNode<8, 64>;
+
+    #[test]
+    fn default_dma_extents_never_overlap_for_large_mappings() {
+        // nvEncodeAPI maps 0x15e-page (1.4 MiB) buffers into the default VA space: a fixed
+        // 1 MiB slot per handle made the next buffer's PTEs overwrite this one's tail.
+        let mut node = Node::new();
+        let a = node
+            .default_dma_reserve(1, 0xc1d0_0007, 0, 0x15e * 0x1000)
+            .unwrap();
+        let b = node.default_dma_reserve(1, 0xc1d0_0007, 0, 0x1000).unwrap();
+        assert_eq!(a, DEFAULT_DMA_BASE);
+        assert!(
+            b >= a + 0x15e * 0x1000,
+            "second mapping {b:#x} overlaps the first"
+        );
+        assert_eq!(b % DEFAULT_DMA_ALIGN, 0);
+    }
+
+    #[test]
+    fn default_dma_extents_are_per_client() {
+        let mut node = Node::new();
+        let a = node.default_dma_reserve(1, 0x5c00_0001, 0, 0x4000).unwrap();
+        let b = node.default_dma_reserve(1, 0x8000_0001, 0, 0x4000).unwrap();
+        assert_eq!((a, b), (DEFAULT_DMA_BASE, DEFAULT_DMA_BASE));
+    }
+
+    #[test]
+    fn default_dma_caller_va_is_recorded_and_avoided() {
+        let mut node = Node::new();
+        let fixed = node
+            .default_dma_reserve(1, 7, DEFAULT_DMA_BASE, 3 * DEFAULT_DMA_ALIGN)
+            .unwrap();
+        assert_eq!(fixed, DEFAULT_DMA_BASE);
+        let next = node.default_dma_reserve(1, 7, 0, 0x1000).unwrap();
+        assert_eq!(next, DEFAULT_DMA_BASE + 3 * DEFAULT_DMA_ALIGN);
+    }
+
+    #[test]
+    fn default_dma_range_is_reused_after_release() {
+        let mut node = Node::new();
+        let a = node.default_dma_reserve(1, 7, 0, 0x1000).unwrap();
+        for slot in node.default_dma.iter_mut() {
+            if slot.is_some_and(|e| e.client == 7 && e.base == a) {
+                *slot = None;
+            }
+        }
+        assert_eq!(node.default_dma_reserve(1, 7, 0, 0x1000), Some(a));
     }
 }
